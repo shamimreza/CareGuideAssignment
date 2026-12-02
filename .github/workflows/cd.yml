@@ -1,0 +1,314 @@
+# Continuous Delivery Workflow
+#
+# Required Secrets & Repository Variables:
+#   - GHCR (Default): Uses the built-in GITHUB_TOKEN with packages:write permission (no manual secret needed).
+#   - AWS ECR + EC2 SSM Deploy (Optional / Production, uses GitHub OIDC — zero static access keys):
+#       Repository Variables (Settings -> Secrets and variables -> Actions -> Variables):
+#         * AWS_REGION       : e.g. us-east-1
+#         * AWS_ROLE_ARN     : IAM Role ARN trusting token.actions.githubusercontent.com for this repo
+#         * ECR_REPOSITORY   : e.g. devops-task
+#         * EC2_INSTANCE_ID  : Target EC2 instance ID managed by AWS SSM (e.g. i-0123456789abcdef0)
+#         * AWS_LOG_GROUP    : (Optional) CloudWatch Logs group name (e.g. /devops-task/prod/app)
+
+name: CD
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+concurrency:
+  group: cd-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-push:
+    name: Multi-Arch Build & Push
+    runs-on: ubuntu-latest
+    outputs:
+      image_uri: ${{ steps.tags.outputs.primary_image_uri }}
+      image_tag: ${{ steps.meta.outputs.sha_tag }}
+      semver_tag: ${{ steps.meta.outputs.version }}
+      registry_type: ${{ steps.tags.outputs.registry_type }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compute image metadata
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="$(tr -d '[:space:]' < VERSION)"
+          fi
+          short_sha="${GITHUB_SHA::7}"
+          build_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          repo_lower="$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          {
+            echo "version=${version}"
+            echo "short_sha=${short_sha}"
+            echo "sha_tag=sha-${short_sha}"
+            echo "build_date=${build_date}"
+            echo "repo_lower=${repo_lower}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure AWS credentials via GitHub OIDC
+        if: vars.AWS_ROLE_ARN != '' && vars.AWS_REGION != '' && vars.ECR_REPOSITORY != ''
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Log in to Amazon ECR
+        id: ecr-login
+        if: vars.AWS_ROLE_ARN != '' && vars.AWS_REGION != '' && vars.ECR_REPOSITORY != ''
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Compute immutable image tags
+        id: tags
+        env:
+          ECR_REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+          ECR_REPO: ${{ vars.ECR_REPOSITORY }}
+          REPO_LOWER: ${{ steps.meta.outputs.repo_lower }}
+          SHA_TAG: ${{ steps.meta.outputs.sha_tag }}
+          SEMVER_TAG: ${{ steps.meta.outputs.version }}
+        run: |
+          ghcr_base="ghcr.io/${REPO_LOWER}"
+          tags="${ghcr_base}:${SHA_TAG},${ghcr_base}:${SEMVER_TAG}"
+          primary_uri="${ghcr_base}:${SHA_TAG}"
+          reg_type="ghcr"
+
+          if [ -n "${ECR_REGISTRY}" ] && [ -n "${ECR_REPO}" ]; then
+            ecr_base="${ECR_REGISTRY}/${ECR_REPO}"
+            tags="${tags},${ecr_base}:${SHA_TAG},${ecr_base}:${SEMVER_TAG}"
+            primary_uri="${ecr_base}:${SHA_TAG}"
+            reg_type="ecr"
+          fi
+
+          {
+            echo "tags=${tags}"
+            echo "primary_image_uri=${primary_uri}"
+            echo "registry_type=${reg_type}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push multi-architecture image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.tags.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            APP_VERSION=${{ steps.meta.outputs.version }}
+            GIT_COMMIT=${{ github.sha }}
+            BUILD_DATE=${{ steps.meta.outputs.build_date }}
+
+  deploy-ec2:
+    name: Deploy to EC2 via SSM (with Auto-Rollback)
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    if: vars.AWS_ROLE_ARN != '' && vars.AWS_REGION != '' && vars.EC2_INSTANCE_ID != ''
+    steps:
+      - name: Configure AWS credentials via GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Deploy container via AWS SSM with smoke test and rollback
+        env:
+          INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          NEW_IMAGE: ${{ needs.build-and-push.outputs.image_uri }}
+          APP_VERSION: ${{ needs.build-and-push.outputs.semver_tag }}
+          AWS_LOG_GROUP: ${{ vars.AWS_LOG_GROUP }}
+        run: |
+          cat > /tmp/remote-deploy.sh <<'REMOTE_EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+
+          CONTAINER_NAME="devops-task-app"
+          STATE_DIR="/var/lib/devops-task"
+          STATE_FILE="${STATE_DIR}/last_good_image"
+          NEW_IMAGE="__NEW_IMAGE__"
+          APP_VERSION="__APP_VERSION__"
+          AWS_REGION="__AWS_REGION__"
+          AWS_LOG_GROUP="__AWS_LOG_GROUP__"
+
+          mkdir -p "${STATE_DIR}"
+
+          PREVIOUS_IMAGE="$(docker inspect --format='{{.Config.Image}}' "${CONTAINER_NAME}" 2>/dev/null || true)"
+          if [ -z "${PREVIOUS_IMAGE}" ] && [ -f "${STATE_FILE}" ]; then
+            PREVIOUS_IMAGE="$(cat "${STATE_FILE}")"
+          fi
+
+          if [[ "${NEW_IMAGE}" == *".amazonaws.com/"* ]]; then
+            REGISTRY_HOST="${NEW_IMAGE%%/*}"
+            aws ecr get-login-password --region "${AWS_REGION}" | docker login --username AWS --password-stdin "${REGISTRY_HOST}"
+          fi
+
+          docker pull "${NEW_IMAGE}"
+
+          run_container() {
+            local image="$1"
+            local log_args=()
+            if [ -n "${AWS_LOG_GROUP}" ]; then
+              log_args=(
+                --log-driver awslogs
+                --log-opt "awslogs-region=${AWS_REGION}"
+                --log-opt "awslogs-group=${AWS_LOG_GROUP}"
+                --log-opt "awslogs-create-group=true"
+                --log-opt "awslogs-stream-prefix=${CONTAINER_NAME}"
+              )
+            fi
+
+            docker rm -f "${CONTAINER_NAME}" 2>/dev/null || true
+            docker run -d \
+              --name "${CONTAINER_NAME}" \
+              --restart unless-stopped \
+              --read-only \
+              --cap-drop ALL \
+              --security-opt no-new-privileges:true \
+              --memory 128m \
+              --cpus 0.5 \
+              -p 8080:8080 \
+              -e PORT=8080 \
+              -e LOG_LEVEL=info \
+              -e APP_ENV=production \
+              -e APP_VERSION="${APP_VERSION}" \
+              ${log_args[@]+"${log_args[@]}"} \
+              "${image}"
+          }
+
+          smoke_test() {
+            for i in $(seq 1 10); do
+              if curl -fsS "http://127.0.0.1:8080/health" | grep -q '"status":"ok"'; then
+                echo "Health check passed on attempt ${i}"
+                return 0
+              fi
+              sleep 2
+            done
+            return 1
+          }
+
+          run_container "${NEW_IMAGE}"
+
+          if smoke_test; then
+            echo "${NEW_IMAGE}" > "${STATE_FILE}"
+            docker image prune -f >/dev/null || true
+            echo "Deployment succeeded: ${NEW_IMAGE}"
+            exit 0
+          fi
+
+          echo "ERROR: Smoke test failed for ${NEW_IMAGE}. Container logs:" >&2
+          docker logs --tail 50 "${CONTAINER_NAME}" >&2 || true
+
+          if [ -n "${PREVIOUS_IMAGE}" ] && [ "${PREVIOUS_IMAGE}" != "${NEW_IMAGE}" ]; then
+            echo "Rolling back to previous image: ${PREVIOUS_IMAGE}" >&2
+            run_container "${PREVIOUS_IMAGE}"
+            if smoke_test; then
+              echo "Rollback succeeded to ${PREVIOUS_IMAGE}" >&2
+            else
+              echo "CRITICAL: Rollback smoke test also failed!" >&2
+            fi
+          else
+            echo "No previous image recorded to roll back to." >&2
+            docker rm -f "${CONTAINER_NAME}" 2>/dev/null || true
+          fi
+
+          exit 1
+          REMOTE_EOF
+
+          sed -i "s|__NEW_IMAGE__|${NEW_IMAGE}|g" /tmp/remote-deploy.sh
+          sed -i "s|__APP_VERSION__|${APP_VERSION}|g" /tmp/remote-deploy.sh
+          sed -i "s|__AWS_REGION__|${AWS_REGION}|g" /tmp/remote-deploy.sh
+          sed -i "s|__AWS_LOG_GROUP__|${AWS_LOG_GROUP}|g" /tmp/remote-deploy.sh
+
+          jq -n --rawfile script /tmp/remote-deploy.sh \
+            '{commands: [$script]}' > /tmp/ssm-params.json
+
+          CMD_ID="$(aws ssm send-command \
+            --instance-ids "${INSTANCE_ID}" \
+            --document-name "AWS-RunShellScript" \
+            --comment "Deploy ${NEW_IMAGE}" \
+            --parameters file:///tmp/ssm-params.json \
+            --query "Command.CommandId" \
+            --output text)"
+
+          echo "SSM Command ID: ${CMD_ID}"
+
+          # Wait for command completion (up to ~180s)
+          for _ in $(seq 1 60); do
+            STATUS="$(aws ssm get-command-invocation \
+              --command-id "${CMD_ID}" \
+              --instance-id "${INSTANCE_ID}" \
+              --query "Status" \
+              --output text 2>/dev/null || echo "Pending")"
+            if [[ "${STATUS}" =~ ^(Success|Failed|Cancelled|TimedOut|Undeliverable|Terminated)$ ]]; then
+              break
+            fi
+            sleep 3
+          done
+
+          echo "=== SSM Output ==="
+          aws ssm get-command-invocation \
+            --command-id "${CMD_ID}" \
+            --instance-id "${INSTANCE_ID}" \
+            --query "StandardOutputContent" \
+            --output text
+
+          echo "=== SSM Errors ==="
+          aws ssm get-command-invocation \
+            --command-id "${CMD_ID}" \
+            --instance-id "${INSTANCE_ID}" \
+            --query "StandardErrorContent" \
+            --output text
+
+          if [ "${STATUS}" != "Success" ]; then
+            echo "Deployment failed with SSM status: ${STATUS}" >&2
+            exit 1
+          fi
+
+  deploy-summary:
+    name: Deployment Summary
+    needs: [build-and-push, deploy-ec2]
+    runs-on: ubuntu-latest
+    if: always() && needs.build-and-push.result == 'success'
+    steps:
+      - name: Write deployment summary
+        run: |
+          {
+            echo "### CD Pipeline Summary"
+            echo ""
+            echo "| Field | Value |"
+            echo "|---|---|"
+            echo "| Image URI | \`${{ needs.build-and-push.outputs.image_uri }}\` |"
+            echo "| Immutable SHA Tag | \`${{ needs.build-and-push.outputs.image_tag }}\` |"
+            echo "| Semantic Version | \`${{ needs.build-and-push.outputs.semver_tag }}\` |"
+            echo "| Platforms | \`linux/amd64, linux/arm64\` |"
+            echo "| Primary Registry | \`${{ needs.build-and-push.outputs.registry_type }}\` |"
+            echo "| EC2 Deploy Status | \`${{ needs.deploy-ec2.result }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
