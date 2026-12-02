@@ -1,0 +1,13 @@
+aws_region                 = "us-east-1"
+project_name               = "devops-task"
+environment                = "staging"
+instance_type              = "t3.micro"
+app_port                   = 8080
+app_version                = "1.0.0"
+log_level                  = "debug"
+container_image            = "ghcr.io/shamimreza/careguideassignment:1.0.0"
+allowed_ingress_cidrs      = ["0.0.0.0/0"]
+log_retention_days         = 7
+enable_detailed_monitoring = false
+root_volume_size_gb        = 20
+github_repository          = ""

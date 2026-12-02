@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+dnf update -y -q
+dnf install -y -q docker
+
+systemctl enable --now docker
+systemctl enable --now amazon-ssm-agent || true
+
+CONTAINER_NAME="devops-task-app"
+STATE_DIR="/var/lib/devops-task"
+mkdir -p "$${STATE_DIR}"
+
+IMAGE="${container_image}"
+
+if [[ "$${IMAGE}" == *".amazonaws.com/"* ]]; then
+  REGISTRY_HOST="$${IMAGE%%/*}"
+  aws ecr get-login-password --region "${aws_region}" | docker login --username AWS --password-stdin "$${REGISTRY_HOST}"
+fi
+
+docker pull "$${IMAGE}"
+docker rm -f "$${CONTAINER_NAME}" 2>/dev/null || true
+
+docker run -d \
+  --name "$${CONTAINER_NAME}" \
+  --restart unless-stopped \
+  --read-only \
+  --cap-drop ALL \
+  --security-opt no-new-privileges:true \
+  --memory 128m \
+  --cpus 0.5 \
+  -p "${app_port}:8080" \
+  -e PORT=8080 \
+  -e LOG_LEVEL="${log_level}" \
+  -e APP_ENV="${environment}" \
+  -e APP_VERSION="${app_version}" \
+  --log-driver awslogs \
+  --log-opt "awslogs-region=${aws_region}" \
+  --log-opt "awslogs-group=${log_group_name}" \
+  --log-opt "awslogs-create-group=false" \
+  --log-opt "awslogs-stream-prefix=$${CONTAINER_NAME}" \
+  "$${IMAGE}"
+
+echo "$${IMAGE}" > "$${STATE_DIR}/last_good_image"
