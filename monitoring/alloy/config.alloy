@@ -1,0 +1,76 @@
+discovery.docker "containers" {
+  host             = "unix:///var/run/docker.sock"
+  refresh_interval = "5s"
+}
+
+discovery.relabel "containers" {
+  targets = discovery.docker.containers.targets
+
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/(.*)"
+    target_label  = "container"
+  }
+
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+    target_label  = "service"
+  }
+
+  rule {
+    source_labels = ["__meta_docker_container_log_stream"]
+    target_label  = "stream"
+  }
+}
+
+loki.source.docker "containers" {
+  host       = "unix:///var/run/docker.sock"
+  targets    = discovery.relabel.containers.output
+  forward_to = [loki.process.json_logs.receiver]
+}
+
+loki.process "json_logs" {
+  forward_to = [loki.write.local.receiver]
+
+  stage.match {
+    selector = "{service=\"app\"}"
+
+    stage.json {
+      expressions = {
+        level       = "level",
+        route       = "route",
+        path        = "path",
+        status      = "status",
+        method      = "method",
+        env         = "env",
+        msg         = "msg",
+        duration_ms = "duration_ms",
+      }
+    }
+
+    // Only bounded, low-cardinality fields become indexed Loki stream labels.
+    stage.labels {
+      values = {
+        level = "",
+        route = "",
+        env   = "",
+      }
+    }
+
+    // High-cardinality / per-request fields stay as structured metadata for filtering.
+    stage.structured_metadata {
+      values = {
+        path        = "",
+        status      = "",
+        method      = "",
+        duration_ms = "",
+      }
+    }
+  }
+}
+
+loki.write "local" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}

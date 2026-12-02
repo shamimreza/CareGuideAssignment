@@ -1,0 +1,14 @@
+# Alternative cron entry (every 5 minutes) for non-systemd servers:
+# */5 * * * * /usr/local/bin/system_health.sh --log-file /var/log/system_health/health_log.txt >/dev/null 2>&1
+
+[Unit]
+Description=Run System Health Check every 5 minutes
+
+[Timer]
+OnCalendar=*:0/5
+RandomizedDelaySec=15s
+Persistent=true
+Unit=system-health.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: devops-task-config
+  namespace: devops-task
+  labels:
+    app.kubernetes.io/name: devops-task
+data:
+  PORT: "8080"
+  LOG_LEVEL: "info"
+  APP_ENV: "kubernetes"
+  SHUTDOWN_TIMEOUT: "10s"
