@@ -1,0 +1,16 @@
+[Unit]
+Description=System Health Check and Metric Logger
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/system_health.sh --log-file /var/log/system_health/health_log.txt
+# Exit codes 0 (healthy) and 1 (warning) keep the unit marked active; exit 2 (critical) marks failed.
+SuccessExitStatus=0 1
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/log/system_health
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
