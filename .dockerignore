@@ -1,0 +1,16 @@
+.git
+.github
+.gitignore
+.env
+.env.*
+*.md
+*.out
+coverage.out
+docker-compose*.yml
+terraform/
+k8s/
+monitoring/
+scripts/
+.vscode/
+.idea/
+*.exe
