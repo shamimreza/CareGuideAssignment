@@ -39,7 +39,7 @@ COPY --from=builder /out/server /app/server
 
 EXPOSE 8080
 
-USER nonroot:nonroot
+USER 65532:65532
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
     CMD ["/app/server", "-healthcheck"]
