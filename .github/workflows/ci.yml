@@ -102,7 +102,7 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: Run Trivy vulnerability scan (fail on CRITICAL)
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: devops-task:ci-${{ github.sha }}
           format: table
@@ -113,7 +113,7 @@ jobs:
 
       - name: Run Trivy advisory summary (HIGH/MEDIUM)
         if: always()
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: devops-task:ci-${{ github.sha }}
           format: table
