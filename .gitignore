@@ -12,6 +12,7 @@ coverage.out
 !.env.example
 *.pem
 *.key
+k8s/secret.yaml
 
 # Terraform
 .terraform/
