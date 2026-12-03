@@ -180,8 +180,8 @@ jobs:
                 --log-driver awslogs
                 --log-opt "awslogs-region=${AWS_REGION}"
                 --log-opt "awslogs-group=${AWS_LOG_GROUP}"
-                --log-opt "awslogs-create-group=true"
-                --log-opt "awslogs-stream-prefix=${CONTAINER_NAME}"
+                --log-opt "awslogs-create-group=false"
+                --log-opt "awslogs-stream=${CONTAINER_NAME}"
               )
             fi
 
