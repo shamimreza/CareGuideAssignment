@@ -271,14 +271,28 @@ terraform apply tfplan
 terraform destroy -var-file="environments/staging.tfvars"
 ```
 
-### Validation Status
+### Validation & Live AWS Execution Status
 
-Validated locally via `hashicorp/terraform:1.10` and `aquasec/trivy:latest`:
+Static validation via `hashicorp/terraform:1.10` and `aquasec/trivy:latest`:
 - `terraform fmt -check -recursive` — **PASS**
 - `terraform init -backend=false && terraform validate` (root + `bootstrap/`) — **`Success! The configuration is valid.`**
 - `trivy config --severity HIGH,CRITICAL` — **0 findings** across IAM, IMDSv2 (`http_tokens = "required"`), encrypted `gp3` EBS, CloudWatch Logs retention, ECR immutability/scanning, and S3 public access blocks. *(Only expected Free-Tier items: outbound `443`/`53` on the SG for GHCR/ECR/SSM API access without paid VPC endpoints, and SSE-S3 `AES256` on the state bucket instead of a paid KMS CMK.)*
 
-*(Note: AWS `apply` was not executed because no AWS account is attached to this local environment; all Terraform modules, remote state config, and OIDC/IAM policies are validated and ready to apply.)*
+Live AWS Staging execution (`us-east-1`, Terraform `v1.10.5`, AWS provider `v5.100.0`) — **applied, verified end-to-end, and destroyed**:
+- **Remote State Bootstrap (`terraform/bootstrap`):** `Apply complete! Resources: 6 added, 0 changed, 0 destroyed.` (versioned/encrypted/TLS-only S3 state bucket + DynamoDB `PAY_PER_REQUEST` lock table `ACTIVE`).
+- **Staging Provisioning (`environments/staging.tfvars`):** `Plan: 13 to add, 0 to change, 0 to destroy.` → `Apply complete! Resources: 13 added, 0 changed, 0 destroyed.`
+- **Real Bug Caught & Fixed Live:** Initial `ec2 get-console-output` surfaced `unknown log opt 'awslogs-stream-prefix' for awslogs log driver` (`awslogs-stream-prefix` is ECS-only; Docker Engine requires `awslogs-stream`). Fixed in [terraform/templates/user_data.sh.tftpl](terraform/templates/user_data.sh.tftpl) and [.github/workflows/cd.yml](.github/workflows/cd.yml), then replaced `aws_instance.app` (`1 added, 0 changed, 1 destroyed`).
+- **Live HTTP Endpoints (`t3.micro`, port `8080`):**
+  - `GET /` → `{"message":"Hello from DevOps Task!","status":"running","version":"1.0.0"}`
+  - `GET /health` → `{"status":"ok"}`
+  - `GET /metrics` → `app_info{version="1.0.0",env="staging"} 1`, `http_requests_total`, `http_request_duration_seconds_count`
+- **CloudWatch Logs (`/devops-task/staging/app`, stream `devops-task-app`):** Verified structured JSON container logs delivered via Docker `awslogs` (`"msg":"server starting"` and `"msg":"http_request"` events for `/`, `/health`, `/metrics`).
+- **Security & AWS Control Plane Checks:**
+  - AWS SSM Agent: `PingStatus: "Online"` (`AgentVersion: "3.3.5828.0"`, Amazon Linux 2023)
+  - IMDSv2 & Storage: `HttpTokens: "required"`, `HttpPutResponseHopLimit: 1`, root `20 GiB gp3` EBS `Encrypted: true`
+  - Security Group: inbound TCP `8080` only (no SSH port `22`), outbound `443`/`53` only
+  - Amazon ECR (`devops-task-staging`): `IMMUTABLE` tags, `scanOnPush: true`, `AES256` encryption
+- **Teardown & Zero Leftover Verification:** `terraform destroy -var-file="environments/staging.tfvars"` → **`Destroy complete! Resources: 13 destroyed.`** Ephemeral test state bucket/DynamoDB table were also removed and verified empty across EC2, ECR, CloudWatch Logs, DynamoDB, and S3 (`$0` ongoing cost).
 
 ---
 

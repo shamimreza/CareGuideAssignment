@@ -38,7 +38,7 @@ docker run -d \
   --log-opt "awslogs-region=${aws_region}" \
   --log-opt "awslogs-group=${log_group_name}" \
   --log-opt "awslogs-create-group=false" \
-  --log-opt "awslogs-stream-prefix=$${CONTAINER_NAME}" \
+  --log-opt "awslogs-stream=$${CONTAINER_NAME}" \
   "$${IMAGE}"
 
 echo "$${IMAGE}" > "$${STATE_DIR}/last_good_image"
